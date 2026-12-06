@@ -1,0 +1,108 @@
+# ============================================================================
+#  VieNeu-TTS trên aaPanel  (Docker → Compose → Add, dán nội dung file này)
+#
+#  Image: 140.245.102.163:5000/extreme007/vieneu-tts:latest
+#         CPU / ONNX Runtime, linux/arm64; build + push bằng build-and-push.bat
+#
+#  Hai service dùng chung một image:
+#    web  Web UI Gradio               http://<ip-server>:7860
+#    api  API OpenAI-compatible       POST http://<ip-server>:8000/v1/audio/speech
+#  Mỗi service tự nạp model riêng và chúng chia nhau CPU: chỉ cần một cái thì xoá
+#  service còn lại.
+#
+#  Trước khi deploy:
+#   1. Registry chạy HTTP nên Docker trên server phải tin nó (bỏ qua nếu server đã
+#      pull được image khác từ 140.245.102.163:5000):
+#        /etc/docker/daemon.json  ->  { "insecure-registries": ["140.245.102.163:5000"] }
+#        systemctl restart docker
+#      Registry có mật khẩu thì chạy thêm: docker login 140.245.102.163:5000
+#   2. Đổi VIENEU_WEB_AUTH và VIENEU_API_KEY bên dưới (đang là CHANGE_ME).
+#   3. Mở cổng 7860 / 8000 ở aaPanel (Security → Firewall) và ở Security List /
+#      NSG của Oracle Cloud; hoặc dùng reverse proxy (xem ghi chú ở "ports").
+#
+#  Lần chạy đầu, container tải model từ Hugging Face vào volume hf_cache nên mất
+#  vài phút mới sẵn sàng; các lần sau dùng lại cache.
+#
+#  Cập nhật sau khi push image mới (trong thư mục project compose của aaPanel):
+#    docker compose pull && docker compose up -d
+# ============================================================================
+
+services:
+  # --------------------------------------------------------------------------
+  # Web UI (Gradio)
+  # --------------------------------------------------------------------------
+  web:
+    image: hub.sieucloud.com/extreme007/vieneu-tts:latest
+    container_name: vieneu-tts-web
+    command: ["python", "apps/gradio_main.py"]
+    restart: unless-stopped
+    ports:
+      - "7860:7860"
+      # Chạy sau reverse proxy của aaPanel (Website → Reverse proxy → http://127.0.0.1:7860)
+      # thì chỉ mở cho localhost:   - "127.0.0.1:7860:7860"
+    environment:
+      GRADIO_SERVER_NAME: "0.0.0.0"
+      GRADIO_SERVER_PORT: "7860"
+      GRADIO_SHARE: "0"
+      # Đăng nhập Web UI, dạng user:password
+      VIENEU_WEB_AUTH: "admin:h0@ng.@n"
+      # HF_TOKEN: "hf_..."            # chỉ cần khi dùng model private trên Hugging Face
+    volumes:
+      - hf_cache:/home/app/.cache/huggingface   # model tải từ Hugging Face
+      - vieneu_home:/home/app/.vieneu           # giọng đã lưu (voice cloning)
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 7860), 3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 120s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # --------------------------------------------------------------------------
+  # API OpenAI-compatible, streaming (apps/openai_speech.py, docs/streaming.vi.md)
+  #   curl http://<ip-server>:8000/v1/audio/speech \
+  #     -H "Authorization: Bearer <VIENEU_API_KEY>" -H "Content-Type: application/json" \
+  #     -d '{"input": "Xin chào", "response_format": "wav"}' -o out.wav
+  # --------------------------------------------------------------------------
+  api:
+    image: hub.sieucloud.com/extreme007/vieneu-tts:latest
+    container_name: vieneu-tts-api
+    command: ["python", "-m", "apps.openai_speech"]
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+      # Sau reverse proxy:   - "127.0.0.1:8000:8000"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      VIENEU_BACKEND: "onnx"
+      # fp32 (mặc định) hoặc int8: int8 nhanh hơn, chạy được 2 luồng thay vì 1
+      VIENEU_PRECISION: "fp32"
+      # VIENEU_MAX_STREAMS: "1"       # số luồng đọc cùng lúc; mặc định fp32 = 1, int8 = 2
+      VIENEU_QUEUE: "4"               # số request được xếp hàng chờ
+      VIENEU_QUEUE_TIMEOUT: "10"      # giây chờ trong hàng trước khi trả 503
+      # Client gửi header: Authorization: Bearer <key>
+      VIENEU_API_KEY: "4317d063f80d2fe00168d6251295c9880edb5960c8f23a37d86a42909c103bc3"
+      VIENEU_WATERMARK: "1"
+    volumes:
+      - hf_cache:/home/app/.cache/huggingface
+      - vieneu_home:/home/app/.vieneu
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 300s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  hf_cache:
+  vieneu_home:
